@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# process-top — top proses Linux by CPU/mem dalam tabel rapi.
+# Read-only: hanya membaca `ps`, tidak mengubah apa pun.
+set -euo pipefail
+
+VERSION="1.0.0"
+LIMIT=15
+SORT="cpu"
+USER_FILTER=""
+NAME_FILTER=""
+MIN_CPU=""
+JSON=0
+NO_HEADER=0
+COLOR="auto"
+WATCH=0
+ITERATIONS=0
+INPUT_FILE=""
+
+usage() {
+    cat <<'EOF'
+process-top — top proses by CPU/mem, sekali jalan atau mode watch.
+
+Pakai:
+  process-top [opsi]
+
+Opsi:
+  -n, --limit N       jumlah proses ditampilkan (default 15, 0 = semua)
+      --sort KEY      cpu (default) | mem | rss | pid | name | time
+  -u, --user USER     hanya proses milik USER
+      --name PATTERN  hanya proses yang namanya mengandung PATTERN
+                      (tidak case-sensitive)
+      --min-cpu PCT   hanya proses dengan %CPU >= PCT
+      --watch SEC     ulangi tiap SEC detik (Ctrl-C buat berhenti)
+      --iterations N  berhenti setelah N kali tampil (buat --watch)
+      --json          output JSON (array)
+      --no-header     tanpa baris header tabel
+      --color         paksa warna
+      --no-color      matikan warna
+      --input FILE    baca baris ps dari FILE (buat testing; format sama
+                      seperti output `ps` yang dipakai script ini)
+  -h, --help          bantuan ini
+      --version       versi
+
+Kolom: PID, USER, %CPU, %MEM, RSS (memori resident), TIME (lama jalan),
+COMMAND (nama proses).
+
+Catatan: %CPU dari `ps` adalah rata-rata selama umur proses, bukan
+pemakaian sesaat seperti di `top`. Buat lonjakan sesaat, pakai --watch
+dan perhatikan perubahan urutannya, atau pakai `top` langsung.
+
+Exit code: 0 ada proses tampil, 1 tidak ada yang cocok, 2 salah pakai.
+EOF
+}
+
+die_usage() {
+    printf 'process-top: %s\n' "$1" >&2
+    printf 'Coba: process-top --help\n' >&2
+    exit 2
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--limit)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            LIMIT="$2"; shift 2 ;;
+        --sort)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            SORT="$2"; shift 2 ;;
+        -u|--user)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            USER_FILTER="$2"; shift 2 ;;
+        --name)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            NAME_FILTER="$2"; shift 2 ;;
+        --min-cpu)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            MIN_CPU="$2"; shift 2 ;;
+        --watch)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            WATCH="$2"; shift 2 ;;
+        --iterations)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            ITERATIONS="$2"; shift 2 ;;
+        --input)
+            [[ $# -ge 2 ]] || die_usage "$1 butuh nilai"
+            INPUT_FILE="$2"; shift 2 ;;
+        --json) JSON=1; shift ;;
+        --no-header) NO_HEADER=1; shift ;;
+        --color) COLOR="always"; shift ;;
+        --no-color) COLOR="never"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --version) printf 'process-top %s\n' "$VERSION"; exit 0 ;;
+        *) die_usage "opsi tidak dikenal: $1" ;;
+    esac
+done
+
+[[ "$LIMIT" =~ ^[0-9]+$ ]] || die_usage "--limit harus bilangan bulat >= 0"
+[[ "$WATCH" =~ ^[0-9]+([.][0-9]+)?$ ]] || die_usage "--watch harus angka detik >= 0"
+[[ "$ITERATIONS" =~ ^[0-9]+$ ]] || die_usage "--iterations harus bilangan bulat >= 0"
+case "$SORT" in
+    cpu|mem|rss|pid|name|time) ;;
+    *) die_usage "--sort harus cpu|mem|rss|pid|name|time" ;;
+esac
+if [[ -n "$MIN_CPU" ]]; then
+    [[ "$MIN_CPU" =~ ^[0-9]+([.][0-9]+)?$ ]] || die_usage "--min-cpu harus angka >= 0"
+fi
+if [[ -n "$INPUT_FILE" && ! -f "$INPUT_FILE" ]]; then
+    die_usage "file --input tidak ada: $INPUT_FILE"
+fi
+if [[ "$JSON" -eq 1 && "$WATCH" != "0" ]]; then
+    die_usage "--json tidak bisa digabung --watch"
+fi
+
+USE_COLOR=0
+if [[ "$COLOR" == "always" ]]; then
+    USE_COLOR=1
+elif [[ "$COLOR" == "auto" && -t 1 && -z "${NO_COLOR:-}" ]]; then
+    USE_COLOR=1
+fi
+
+# Ambil data mentah: pid ppid user %cpu %mem rss(KiB) etime comm
+collect() {
+    if [[ -n "$INPUT_FILE" ]]; then
+        cat -- "$INPUT_FILE"
+    else
+        ps -eo pid,ppid,user,%cpu,%mem,rss,etime,comm --no-headers
+    fi
+}
+
+# etime ps: [[dd-]hh:]mm:ss -> detik, buat sort --sort time
+etime_seconds() {
+    local t="$1" days=0 rest="$1"
+    if [[ "$t" == *-* ]]; then
+        days="${t%%-*}"
+        rest="${t#*-}"
+    fi
+    local IFS=:
+    # shellcheck disable=SC2206
+    local parts=($rest)
+    unset IFS
+    local secs=0
+    if [[ ${#parts[@]} -eq 3 ]]; then
+        secs=$((10#${parts[0]} * 3600 + 10#${parts[1]} * 60 + 10#${parts[2]}))
+    elif [[ ${#parts[@]} -eq 2 ]]; then
+        secs=$((10#${parts[0]} * 60 + 10#${parts[1]}))
+    else
+        secs=0
+    fi
+    printf '%s' $((days * 86400 + secs))
+}
+
+human_kib() {
+    awk -v kib="$1" 'BEGIN {
+        split("KiB MiB GiB TiB", u, " ")
+        v = kib; i = 1
+        while (v >= 1024 && i < 4) { v /= 1024; i++ }
+        if (i == 1) printf "%d %s", v, u[i]
+        else printf "%.1f %s", v, u[i]
+    }'
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    printf '%s' "$s"
+}
+
+# Cetak sekali; return 0 kalau ada baris tampil, 1 kalau kosong.
+render_once() {
+    local raw
+    raw="$(collect)" || return 2
+
+    # Normalisasi + filter. Output per baris (tab-separated):
+    # pid user cpu mem rss_kib etime etime_secs comm ppid
+    local rows=""
+    local pid ppid user cpu mem rss etime comm
+    while read -r pid ppid user cpu mem rss etime comm; do
+        [[ -n "${pid:-}" ]] || continue
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        comm="${comm:-?}"
+        if [[ -n "$USER_FILTER" && "$user" != "$USER_FILTER" ]]; then
+            continue
+        fi
+        if [[ -n "$NAME_FILTER" ]]; then
+            local comm_lc="${comm,,}" pat_lc="${NAME_FILTER,,}"
+            [[ "$comm_lc" == *"$pat_lc"* ]] || continue
+        fi
+        if [[ -n "$MIN_CPU" ]]; then
+            awk -v a="$cpu" -v b="$MIN_CPU" 'BEGIN { exit !(a >= b) }' || continue
+        fi
+        local secs
+        secs="$(etime_seconds "$etime")"
+        rows+="${pid}"$'\t'"${user}"$'\t'"${cpu}"$'\t'"${mem}"$'\t'"${rss}"$'\t'"${etime}"$'\t'"${secs}"$'\t'"${comm}"$'\t'"${ppid}"$'\n'
+    done <<< "$raw"
+
+    if [[ -z "$rows" ]]; then
+        if [[ "$JSON" -eq 1 ]]; then
+            printf '[]\n'
+        else
+            printf 'Tidak ada proses yang cocok.\n' >&2
+        fi
+        return 1
+    fi
+
+    # Sort. Kolom: 1 pid, 2 user, 3 cpu, 4 mem, 5 rss, 6 etime, 7 secs, 8 comm
+    local sorted
+    case "$SORT" in
+        cpu)  sorted="$(printf '%s' "$rows" | sort -t$'\t' -k3,3gr -k5,5gr)" ;;
+        mem)  sorted="$(printf '%s' "$rows" | sort -t$'\t' -k4,4gr -k3,3gr)" ;;
+        rss)  sorted="$(printf '%s' "$rows" | sort -t$'\t' -k5,5gr -k3,3gr)" ;;
+        pid)  sorted="$(printf '%s' "$rows" | sort -t$'\t' -k1,1n)" ;;
+        name) sorted="$(printf '%s' "$rows" | sort -t$'\t' -k8,8f -k3,3gr)" ;;
+        time) sorted="$(printf '%s' "$rows" | sort -t$'\t' -k7,7gr -k3,3gr)" ;;
+    esac
+
+    if [[ "$LIMIT" -gt 0 ]]; then
+        sorted="$(printf '%s\n' "$sorted" | head -n "$LIMIT")"
+    fi
+
+    if [[ "$JSON" -eq 1 ]]; then
+        printf '[\n'
+        local first=1
+        while IFS=$'\t' read -r pid user cpu mem rss etime secs comm ppid; do
+            [[ -n "${pid:-}" ]] || continue
+            [[ "$first" -eq 1 ]] || printf ',\n'
+            first=0
+            printf '  {"pid": %s, "ppid": %s, "user": "%s", "cpu_percent": %s, "mem_percent": %s, "rss_kib": %s, "elapsed": "%s", "elapsed_seconds": %s, "command": "%s"}' \
+                "$pid" "$ppid" "$(json_escape "$user")" "$cpu" "$mem" "$rss" \
+                "$(json_escape "$etime")" "$secs" "$(json_escape "$comm")"
+        done <<< "$sorted"
+        printf '\n]\n'
+        return 0
+    fi
+
+    local c_reset="" c_bold="" c_red="" c_yellow=""
+    if [[ "$USE_COLOR" -eq 1 ]]; then
+        c_reset=$'\033[0m'; c_bold=$'\033[1m'
+        c_red=$'\033[1;31m'; c_yellow=$'\033[1;33m'
+    fi
+
+    if [[ "$NO_HEADER" -eq 0 ]]; then
+        printf '%s%7s  %-12s %6s %6s %10s %12s  %s%s\n' \
+            "$c_bold" "PID" "USER" "%CPU" "%MEM" "RSS" "TIME" "COMMAND" "$c_reset"
+    fi
+    while IFS=$'\t' read -r pid user cpu mem rss etime secs comm ppid; do
+        [[ -n "${pid:-}" ]] || continue
+        : "$ppid"  # ppid hanya ditampilkan di JSON
+        local color=""
+        if [[ "$USE_COLOR" -eq 1 ]]; then
+            if awk -v a="$cpu" 'BEGIN { exit !(a >= 50) }'; then
+                color="$c_red"
+            elif awk -v a="$cpu" 'BEGIN { exit !(a >= 10) }'; then
+                color="$c_yellow"
+            fi
+        fi
+        printf '%s%7s  %-12s %6s %6s %10s %12s  %s%s\n' \
+            "$color" "$pid" "$user" "$cpu" "$mem" \
+            "$(human_kib "$rss")" "$etime" "$comm" "$c_reset"
+    done <<< "$sorted"
+    return 0
+}
+
+if [[ "$WATCH" == "0" ]]; then
+    render_once
+    exit $?
+fi
+
+count=0
+while true; do
+    if [[ -t 1 ]]; then
+        printf '\033[H\033[2J'
+    fi
+    printf 'process-top — %s (sort: %s, tiap %ss, Ctrl-C berhenti)\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$SORT" "$WATCH"
+    render_once || true
+    count=$((count + 1))
+    if [[ "$ITERATIONS" -gt 0 && "$count" -ge "$ITERATIONS" ]]; then
+        break
+    fi
+    sleep "$WATCH"
+done
+exit 0
